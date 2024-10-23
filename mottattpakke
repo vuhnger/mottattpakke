@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# vim: fileencoding=utf-8:ts=4:sw=4
+
+# Denne filen er under versjonskontroll. Vennligst endre filen slik:
+# megselv $ cat ~/.hgrc
+# [ui]
+# Meg Selv <megselv@ifi.uio.no>
+# megselv $ hg clone ~termvakt/src/pakke
+# megselv $ $EDITOR finnpakke
+# megselv $ hg ci
+# megselv $ hg push
+# megselv $ ssh termvakt@$HOST
+# megselv $ cd ~termvakt/src/pakke
+# megselv $ hg up
+
+# Se http://mercurial-scm.org/ for mere informasjon om hg
+
+#
+
+verbose = False # For testing, set to False in production
+
+import sys
+from os.path import normpath, join, dirname, exists, islink
+import os
+import pwd
+import smtplib
+import argparse
+from email.MIMEText import MIMEText
+from email.Header import Header
+from time import time, ctime
+from package import Package, PackageList
+import subprocess
+from subprocess import Popen, PIPE
+
+prefix = join("/", "hom", "termvakt") # point this to install dir
+templatename = normpath(join(prefix, "share", "mottatpakke.tmp"))
+package_list_db = normpath(join(prefix, "share", "mottattpakke.list"))
+
+def sanity(user):
+	"""A common error: switching arguments wrong. This checks for that."""
+	msg = [] # List of error messages served to user
+	if user.startswith("-") :
+		msg.append("Brukernavnet begynner med -")
+		if verbose:
+            print("-")
+	if not user.islower():
+		msg.append("Brukernavnet (%s) har store bokstaver" % user)
+		if verbose:
+            print("lc")
+	try:
+		pw = pwd.getpwnam(user)
+	except:
+		msg.append("Brukeren (%s) finnes ikke" % user)
+		if verbose:
+            print("nouser")
+	if msg:
+		if verbose:
+            print("exc")
+		print(>>sys.stderr, "%s: mulig feil:" % sys.argv[0])
+		print(>>sys.stderr, "\n".join(map(lambda x: '    ' + x, msg)))
+		print(>>sys.stderr, "Er dette riktig? y/n ",)
+		assert sys.stdin.readline().lower().startswith('y'), "Avbrutt av bruker"
+
+def check_in_ldap(user):
+    """Checks if the user is registered as an employee at IFI in LDAP."""
+	msg = [] # List of error messages served to user
+    p = subprocess.Popen(['ldapsearch', '-x', '-H', 'ldap://ldap.uio.no/',
+            '-b', 'cn=people,dc=uio,dc=no', 'uid='+user],
+            stdout=subprocess.PIPE) # Search in LDAP
+    lines = p.communicate()[0].split('\n')
+
+    for line in lines:
+        # 1505 is IFI. Students should not get packages,
+        # only employees and associates.
+        if "1505" in line and ("ANSATT" in line or "TILKNYTTET" in line):
+            return
+
+    # This also happens if the user name provided is not the primary user name.
+    msg.append("%s er ikke registrert som tilknyttet IFI, og er sannsynligvis ikke ansatt her. Sjekk nøye at du har funnet riktig bruker." % user)
+
+    if msg:
+        if verbose: print "ldap"
+		print >>sys.stderr, "%s: mulig feil:" % sys.argv[0]
+		print >>sys.stderr, "\n".join(map(lambda x: '    ' + x, msg))
+		print >>sys.stderr, "Er dette riktig? y/n ",
+		assert sys.stdin.readline().lower().startswith('y'), "Avbrutt av bruker"
+
+def get_address(user):
+	"""Returns the email-address associated with username."""
+    msg = []
+    if '@' in user:
+        msg.append("Du har oppgitt en epostadresse (eller fått med en @ i brukernavnet). Programmet vil ikke sjekke om brukeren er tilknyttet IFI.")
+    else:
+        user = user + "@ulrik.uio.no"
+    if msg:
+        if verbose: print "get_address"
+		print >>sys.stderr, "%s: mulig feil:" % sys.argv[0]
+		print >>sys.stderr, "\n".join(map(lambda x: '    ' + x, msg))
+		print >>sys.stderr, "Er dette riktig? y/n ",
+		assert sys.stdin.readline().lower().startswith('y'), "Avbrutt av bruker"
+    if verbose: print "returning user " + user
+    return user
+
+def get_mail_template():
+	"""Finds the correct template for the mail and returns it as a string."""
+	if verbose:
+		print "Getting template from %s." % templatename
+	templatefile = open(templatename,"rU")
+	template = templatefile.read()
+	templatefile.close()
+	return template
+
+def get_signature():
+	"""Finds the realname of caller."""
+	return pwd.getpwuid(os.getuid())[4]
+
+def get_sender():
+	"""Finds the username of the caller"""
+	return pwd.getpwuid(os.getuid())[0]
+
+def sendmail(toaddr, fromaddr, body, subject, ccaddr=""):
+	"""Sends a mail.
+
+	Parameters:
+		toaddr - Recipient
+		fromaddr - From address
+		body - Body of the mail
+		subject - Subject header
+		ccaddr - Copies to these (optional)
+	"""
+	# Build the message
+	msg = MIMEText(body,"plain","iso-8859-1")
+	msg["Subject"] = Header(subject.encode("iso-8859-1"),"iso-8859-1")
+	msg["From"] = fromaddr
+	msg["To"] = toaddr
+	if ccaddr: msg["Cc"] = ccaddr
+
+	if verbose:
+		print "***MAIL***"
+		print msg
+		print "***MAIL***"
+
+	# Make the addresslist
+	toaddrs = [toaddr, ccaddr]
+
+	# Send the mail
+	try:
+		server = smtplib.SMTP('smtp.uio.no')
+		if verbose: server.set_debuglevel(1)
+		server.sendmail(fromaddr, toaddrs, msg.as_string())
+		server.quit()
+	except:
+		print "ERROR: Couldn't send mail."
+
+
+def generate_uuid():
+	"""Generates a unique id"""
+	# Use the time
+	time_int = int(time()*1e6)
+	alphabet = "123456789ABCDEFGHJKMNPQRTVWXYZabcdefghjkmnpqrtvwxy"
+	uuid = ""
+	while time_int > 0:
+		uuid += alphabet[time_int % len(alphabet)];
+		time_int /= len(alphabet);
+
+	return uuid
+
+
+def print_to_printer(message, printer=None):
+	"""(Physically) Prints the message to the given printer"""
+
+	# margins values are in points (each point is 0.35mm)
+	margins = "-o page-left=80 -o page-right=80 -o page-top=80 -pagebottom=80"
+	if printer == None:
+		print_process = os.popen("lpr %s" % margins, "w")
+	else:
+		print_process = os.popen("lpr %s -P %s" % (margins,printer), "w")
+	print_process.write(message)
+	print_process.close()
+
+def generate_printable_message(receiver, sender, body):
+	""" Generate a message ready for printing"""
+	message = "Generated: %s\n\n" % ctime()
+	message += "TO: %s\n" %  receiver
+	message += "FROM: %s\n\n" % sender
+	message += body
+	return message
+
+def recieve_package(user, size, printername, location):
+    """assumes all packages have the same size, printer, and location"""
+    """Returns 1 if there is an error, else returns 0"""
+    if not '@' in user:
+        sanity(user)
+        check_in_ldap(user)
+
+    # set package description
+    if size == "letter":
+        size_description_no = "et brev"
+        package_referal_no = "Det"
+        size_description_en = "a letter"
+    else:
+        size_description_no = "en %s pakke" % ({"small" : "liten", "medium" :
+                "mellomstor", "large":"stor"}[size])
+        package_referal_no = "Den"
+        size_description_en = "a %s package" % size
+    if size == "large":
+        size_description_no += " (trenger tralle)"
+        size_description_en += " (needs trolley)"
+
+    package_list = PackageList(package_list_db)
+
+    email = get_address(user)
+    package = package_list.create_package(time(), user, email,
+                          get_sender(), size, -1, location)
+    package_id = package.printable_id()
+    signature = get_signature()
+
+    template = get_mail_template()
+    mailtext = template % (size_description_no,package_referal_no, package_id,
+            signature, size_description_en, package_id, signature)
+    subject = u"Du har mottatt en pakke/You have received a package"
+    #fromaddr = "%s <termvakt@matnat.uio.no>" % signature # DELETED: misleading
+    #fromaddr = "Termvakten <termvakt@matnat.uio.no>" # DELETED: replies is sent
+    #to the wrong address. It is termvakt@ifi.uio.no that uses this script
+    #to the wrong address. It is ifi-vakter@ifi.uio.no that uses this script.
+    # termvakt@ifi.uio.no is a RT-que
+    fromaddr = "Termvakten <termvakt@ifi.uio.no>"
+    cc = ""
+    printable_message = generate_printable_message(email, get_sender(),
+            mailtext)
+
+    print "Package ID: %s" % package_id
+    print "Printing to %s" % printername
+    print_to_printer(printable_message, printername)
+
+    print "Sending email to %s" % email
+#	if cc: "And copy to %s" % cc
+    sendmail(email,fromaddr,mailtext,subject,cc)
+
+    print "Saving package information"
+    package_list.close()
+    return 0
+
+def main():
+    parser = argparse.ArgumentParser(description= \
+            "Sender mail til bruker om at han/hun har mottatt en pakke")
+    parser.add_argument('-s', '--size', type=str, nargs='?', default='medium', \
+            help= "Størrelsen på pakken (letter, small, medium, large), \
+            default er medium", choices=['letter','small','medium','large'])
+    parser.add_argument('-p', '--printer', type=str, nargs='?', \
+            default='pullprint_ricoh', help="Printer som lappen blir skrevet ut til \
+            (default er pullprint_ricoh)")
+    parser.add_argument('-l', '--location', type=str, nargs='?', \
+            default='skapet', help="Hvor pakken er, default er skapet")
+    parser.add_argument('users', type=str, nargs='+', help=\
+            "En eller flere brukere som har fått pakker \
+            eventuelt (fullstendige) epostadresser.")
+
+    args = parser.parse_args()
+    size = args.size
+    printer = args.printer
+    location = args.location
+    users = args.users
+
+    for user in users:
+        recieve_package(user, size, printer, location)
+
+if __name__ == "__main__":
+	main()
